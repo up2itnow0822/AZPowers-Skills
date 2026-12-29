@@ -2,21 +2,113 @@
 Message compression/decompression service for agent communications.
 Port: 8100
 """
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel
+from starlette.responses import PlainTextResponse
 from typing import Optional
 from collections import deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+import hmac
+import logging
+import os
+import re
+import secrets
+import tempfile
 import time
 
-app = FastAPI(title="ITP Service", version="1.0.0")
+logger = logging.getLogger(__name__)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# History access token, generated at startup and stored with owner-only permissions.
+_history_token: Optional[str] = None
+
+_LOCAL_HOST = re.compile(rb"(?:127\.0\.0\.1|localhost)(?::([0-9]{1,5}))?", re.IGNORECASE | re.ASCII)
+
+
+def _history_token_path() -> Path:
+    return Path.home() / ".clawpowers" / "itp-history-token"
+
+
+def _write_history_token(token: str) -> None:
+    path = _history_token_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # mkstemp creates the file with mode 0600. Replacing the destination swaps
+    # out any existing file or symlink instead of following it.
+    fd, tmp = tempfile.mkstemp(prefix=".itp-history-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(token + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _history_token
+    _history_token = None
+    try:
+        token = secrets.token_urlsafe(32)
+        _write_history_token(token)
+        _history_token = token
+    except OSError as exc:
+        logger.error("History endpoint disabled: could not create token file (%s)", type(exc).__name__)
+    try:
+        yield
+    finally:
+        _history_token = None
+
+
+def _valid_host(host: bytes) -> bool:
+    match = _LOCAL_HOST.fullmatch(host)
+    if not match:
+        return False
+    port = match.group(1)
+    return port is None or 1 <= int(port) <= 65535
+
+
+class LocalHostMiddleware:
+    """Reject requests whose Host header is not a local loopback name."""
+
+    def __init__(self, app):
+        self.asgi_app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            hosts = [value for key, value in scope.get("headers", []) if key.lower() == b"host"]
+            if len(hosts) != 1 or not _valid_host(hosts[0]):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    response = PlainTextResponse("Invalid host header", status_code=400)
+                    await response(scope, receive, send)
+                return
+        await self.asgi_app(scope, receive, send)
+
+
+async def _require_history_token(request: Request) -> None:
+    expected = _history_token
+    values = request.headers.getlist("authorization")
+    scheme, _, supplied = (values[0] if len(values) == 1 else "").partition(" ")
+    if not expected or scheme.lower() != "bearer" or not supplied or not hmac.compare_digest(
+        supplied.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Valid local credentials required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+app = FastAPI(title="ITP Service", version="1.0.0", lifespan=lifespan)
+
+# No CORS middleware: browsers are not granted cross-origin access.
+app.add_middleware(LocalHostMiddleware)
 
 # --- Codebook ---
 # Maps human-readable phrases/words to ITP short codes
@@ -259,8 +351,9 @@ async def codebook():
     }
 
 
-@app.get("/tools/history")
+@app.get("/tools/history", dependencies=[Depends(_require_history_token)])
 async def history(limit: int = 20):
+    limit = max(1, min(limit, 1000))
     items = list(_history)
     return {
         "count": len(items),
