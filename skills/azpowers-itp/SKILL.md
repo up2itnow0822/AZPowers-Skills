@@ -198,7 +198,9 @@ curl -s http://localhost:8100/tools/stats | python -m json.tool
 curl -s http://localhost:8100/tools/codebook | python -m json.tool
 
 # View recent history
-curl -s 'http://localhost:8100/tools/history?limit=5' | python -m json.tool
+# The service generates a new token at startup; the file is readable only by its owner.
+# Use stdin for the header so the token does not appear in the process list.
+printf 'Authorization: Bearer %s\n' "$(cat ~/.clawpowers/itp-history-token)" | curl -s -H @- 'http://localhost:8100/tools/history?limit=5' | python -m json.tool
 ```
 
 ---

@@ -153,7 +153,9 @@ const result = await itpEncode('Please analyze and synthesize the performance re
 | `/tools/decode` | POST | Decompress message |
 | `/tools/stats` | GET | Compression analytics |
 | `/tools/codebook` | GET | View codebook |
-| `/tools/history` | GET | Recent message history |
+| `/tools/history` | GET | Recent message history (requires local bearer token) |
+
+The ITP service accepts only the `127.0.0.1` and `localhost` hosts and does not allow browser cross-origin requests. On each startup it writes a new history token to `~/.clawpowers/itp-history-token` with mode `0600`. Send it as `Authorization: Bearer <token>`. The `limit` parameter is clamped to 1–1000.
 
 ### ITP Codebook (partial)
 
